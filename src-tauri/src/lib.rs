@@ -7,6 +7,7 @@
 //! - `project`   cwd -> project name, kind, branch, tool             (WP-2)
 //! - `classify`  the port taxonomy: category and framework           (WP-10)
 //! - `launchd`   the launchd job behind a process, and its KeepAlive
+//! - `login_item` which copy start at login starts
 //! - `taskline`  the session log every kill lands in                 (WP-10)
 //! - `relaunch`  a killed process started again from its record      (WP-10)
 //! - `tray`      menu-bar icon, menu, close-to-hide                  (WP-4, WP-8a)
@@ -26,6 +27,7 @@ mod docker;
 mod hidden;
 mod kill;
 mod launchd;
+mod login_item;
 mod model;
 mod ports;
 mod project;
@@ -60,6 +62,9 @@ pub fn run() {
             // The watches load before the tray: its refresh thread observes them from its first snapshot.
             watch::setup(app.handle());
             settings::enable_autostart_on_first_run(app.handle());
+            // After the first-run rule, which writes the item for this copy: only an item that
+            // names another copy is left to repair.
+            login_item::repair(app.handle());
             // The Dock policy and the shortcuts come from the settings, and the tray's labels
             // read the registered shortcuts: settings first, shortcuts second, the tray after.
             let settings = settings::load(app.handle());

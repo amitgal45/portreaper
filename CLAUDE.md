@@ -29,6 +29,12 @@ Part of: PortReaper (`~/work/portreaper`). Startup-wide rules come from the pare
   - `listeners` and `sysinfo` see other users' processes only partially without root. Show what
     is known and leave the rest `null`; never fail the whole list over one process.
   - `src-tauri/gen/` is generated and ignored. `src-tauri/target/` is 2+ GB; never commit it.
+  - Start at login is a LaunchAgent that names one binary by its full path, and "on" only means
+    that the file exists. `login_item.rs` repoints it at launch when the copy it names is gone or
+    is outside the Applications folders and this one is inside them; a release build run from a
+    build folder never takes it from the installed copy. Such a build is still a second app with
+    the same bundle identifier, and Spotlight lists it next to the installed one: delete a local
+    release build once the check it was made for is done.
 
 ## Release (WP-16)
 - The app updates itself from GitHub Releases: `src-tauri/src/update.rs` checks the endpoint in

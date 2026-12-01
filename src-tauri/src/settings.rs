@@ -24,6 +24,10 @@
 //! which would point at the debug binary, and never touches the flag, so the release build's
 //! first run is still a first run. The decision itself is [`should_enable_autostart`], pure and
 //! tested.
+//!
+//! The login item names one copy of the app by its path. Which copy that is once a second one
+//! exists (the first was opened from Downloads, or is a build) is `crate::login_item`'s rule,
+//! applied at every launch after the first-run rule.
 
 use std::io::ErrorKind;
 
