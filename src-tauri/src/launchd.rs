@@ -330,7 +330,7 @@ pub(crate) fn restarts_at(path: &Path, label: &str) -> Option<bool> {
 
 /// The plist at `path`, read as [`restarts_at`] says. The file is opened once, and what is
 /// checked is what is read: no other file can take its place between the check and the read.
-fn read_plist(path: &Path) -> Option<plist::Value> {
+pub(crate) fn read_plist(path: &Path) -> Option<plist::Value> {
     // O_NONBLOCK: opening a FIFO for reading does not wait for a writer. A regular file ignores it.
     let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).ok()?;
     let meta = file.metadata().ok()?;
