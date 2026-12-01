@@ -5,6 +5,13 @@ section whose heading matches the tag (`v0.2.0` → `## 0.2.0`) into the GitHub 
 app shows it in its update dialog. Add a section for every release before tagging it
 (the recipe is in `CLAUDE.md`).
 
+## 0.6.1
+
+- **Start at login starts the installed copy:** the login item kept the path of the copy that
+  first turned it on. If that was a copy opened from Downloads, or one since moved or deleted,
+  login started an old PortReaper or nothing, even after an update. Now the copy in Applications
+  takes the item over when it opens. Start at login that is off stays off.
+
 ## 0.6.0
 
 - **New look:** a native macOS skin in light and dark: new icons, a flat sidebar with plain
