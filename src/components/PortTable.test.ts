@@ -113,12 +113,13 @@ describe("PortTable: frame and empty states", () => {
   });
 
   it("quotes the trimmed query when a search matches nothing, under any filter", () => {
-    for (const category of ["all", "watching"] as CategoryFilter[]) {
+    for (const category of ["all", "watching", "dev"] as CategoryFilter[]) {
       const wrapper = mountTable({ query: "  vite ", category });
       expect(wrapper.text()).toContain("No ports match “vite”.");
       expect(wrapper.text()).toContain("Esc clears the search.");
       expect(wrapper.text()).not.toContain("No watched ports.");
       expect(wrapper.text()).not.toContain("No listening ports.");
+      expect(wrapper.text()).not.toContain("Nothing in this filter.");
     }
   });
 
@@ -126,6 +127,9 @@ describe("PortTable: frame and empty states", () => {
     const wrapper = mountTable({ query: "   ", category: "all" });
     expect(wrapper.text()).toContain("No listening ports.");
     expect(wrapper.text()).not.toContain("No ports match");
+    const watching = mountTable({ query: "   ", category: "watching" });
+    expect(watching.text()).toContain("No watched ports.");
+    expect(watching.text()).not.toContain("No ports match");
   });
 
   it("says No watched ports. under the watching filter", () => {
