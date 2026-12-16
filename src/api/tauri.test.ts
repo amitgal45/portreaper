@@ -24,7 +24,7 @@ interface Row {
   args?: Record<string, unknown>;
 }
 
-/** One row per `tauriApi` method. Names and keys are literal (R1); the parity block ties them to Rust. */
+/** One row per `tauriApi` method. Names and keys are literals; the parity block ties them to Rust. */
 const rows: Row[] = [
   { method: "listPorts", call: () => tauriApi.listPorts(), command: "list_ports" },
   {
@@ -93,14 +93,11 @@ describe("tauriApi results", () => {
     await expect(call()).resolves.toBe(sentinel);
   });
 
-  it.each(rows.filter((r) => r.method === "killProcess" || r.method === "freePort"))(
-    "$method rejects with what invoke rejected",
-    async ({ method, call }) => {
-      const err = new Error(`${method} failed`);
-      invoke.mockRejectedValueOnce(err);
-      await expect(call()).rejects.toBe(err);
-    },
-  );
+  it.each(rows)("$method rejects with what invoke rejected", async ({ method, call }) => {
+    const err = new Error(`${method} failed`);
+    invoke.mockRejectedValueOnce(err);
+    await expect(call()).rejects.toBe(err);
+  });
 });
 
 // Vitest runs from the project root; import.meta.url is rewritten under happy-dom, so anchor on cwd.
@@ -113,6 +110,8 @@ const rustCommands = new Map(
   [...commandsRs.matchAll(/#\[tauri::command\]\s*pub (?:async )?fn (\w+)\(([^)]*)\)/g)].map(
     ([, name, params]) => [
       name,
+      // Assumes no comma inside a param type (generics, tuples). Injected params other than
+      // `app` (State, Window) would count as keys.
       params
         .split(",")
         .map((p) => p.trim())
@@ -132,6 +131,7 @@ async function observed(): Promise<Map<string, string[]>> {
     invoke.mockReset();
     await call();
     const [name, args] = invoke.mock.calls[0] as [string, Record<string, unknown>?];
+    expect(seen.has(name), `two methods invoke ${name}`).toBe(false);
     seen.set(name, Object.keys(args ?? {}).sort());
   }
   return seen;
@@ -140,6 +140,8 @@ async function observed(): Promise<Map<string, string[]>> {
 describe("parity with src-tauri/src/commands.rs", () => {
   it("finds exactly 16 commands", () => {
     expect(rustCommands.size).toBe(16);
+    // Every attribute, in any form, must be one the parser read: no command is skipped silently.
+    expect(commandsRs.match(/#\[tauri::command\b/g)?.length).toBe(rustCommands.size);
   });
 
   it("names the same commands as tauriApi", async () => {
