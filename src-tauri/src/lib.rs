@@ -15,13 +15,17 @@
 //! - `quick`     the Quick window that hosts "Free a port…"          (WP-8a)
 //! - `settings`  settings on disk; start at login on first run       (WP-8a)
 //! - `hidden`    the ports the user left out of every list and bulk kill
+//! - `docker`    the container behind a port Docker's backend holds     (WP-20)
+//! - `watch`     watched ports and their notifications                (WP-18)
 //! - `update`    auto-update from GitHub Releases                    (WP-16)
 //! - `commands`  the thin `#[tauri::command]` layer
+//! - `cli`       the command line: the same executable started with arguments (WP-24)
 //!
 //! Every plugin is registered here and allowed in `capabilities/default.json`. Add new ones in
 //! both places in the same commit.
 
 mod classify;
+pub mod cli;
 mod commands;
 mod docker;
 mod hidden;
