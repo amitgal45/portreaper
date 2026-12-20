@@ -105,9 +105,13 @@ function entry(partial: Partial<PortEntry> & Pick<PortEntry, "port" | "pid" | "p
     protected: false,
     container: null,
     launchd: null,
+    agent: null,
     ...partial,
   };
 }
+
+/** #26: the made-up main checkout the three mock worktree rows belong to. */
+const MOCK_AGENT_REPO = { mainRoot: "/Users/dev/code/orchard", repo: "orchard" } as const;
 
 export const MOCK_ENTRIES: PortEntry[] = [
   entry({
@@ -125,6 +129,15 @@ export const MOCK_ENTRIES: PortEntry[] = [
       branch: "feature/cart",
       tool: "next",
     },
+    // #26: a Claude Code session in a linked worktree of one made-up repo, named by its
+    // environment, its CLAUDE_PID alive. The three worktree rows share `MOCK_AGENT_REPO`.
+    agent: {
+      kind: "claudeCode",
+      nameSignal: "claudeCodeVar",
+      state: "working",
+      stateSignal: "claudePidAlive",
+      worktree: { name: "cart-fix", branch: "feature/cart", ...MOCK_AGENT_REPO },
+    },
   }),
   entry({
     port: 5173,
@@ -140,6 +153,14 @@ export const MOCK_ENTRIES: PortEntry[] = [
       kind: "node",
       branch: "main",
       tool: "vite",
+    },
+    // #26 (H5): CLAUDECODE in a main checkout: the Claude Code name, no worktree fields.
+    agent: {
+      kind: "claudeCode",
+      nameSignal: "claudeCodeVar",
+      state: "working",
+      stateSignal: "ancestor",
+      worktree: null,
     },
   }),
   entry({
@@ -159,6 +180,14 @@ export const MOCK_ENTRIES: PortEntry[] = [
       branch: "amit/TR-120-hero",
       tool: "vite",
     },
+    // #26: a Codex worktree, named by its folder under $CODEX_HOME/worktrees, whose folder is gone.
+    agent: {
+      kind: "codex",
+      nameSignal: "codexFolder",
+      state: "leftBehind",
+      stateSignal: "cwdGone",
+      worktree: { name: "hero-copy", branch: "codex/hero-copy", ...MOCK_AGENT_REPO },
+    },
   }),
   entry({
     port: 8080,
@@ -176,6 +205,14 @@ export const MOCK_ENTRIES: PortEntry[] = [
       kind: "node",
       branch: "main",
       tool: "nest",
+    },
+    // #26: a plain linked worktree with no name signal: "Worktree", state unknown.
+    agent: {
+      kind: "worktree",
+      nameSignal: "none",
+      state: "unknown",
+      stateSignal: "none",
+      worktree: { name: "api-v2", branch: "api-v2", ...MOCK_AGENT_REPO },
     },
   }),
   entry({

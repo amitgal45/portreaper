@@ -158,6 +158,14 @@ pub fn should_carry(worktree: bool, name: NameSignal) -> bool {
     worktree || name != NameSignal::None
 }
 
+/// The agent a process is, by its own name or the basename of its argv[0] (H3, Keren): the npm
+/// install of Claude Code runs as `node`, so the process name alone misses it. Exact matches
+/// only: `claude-helper` is not `claude`. Not checked on a Mac.
+pub fn agent_label(name: &str, argv0: Option<&str>) -> Option<&'static str> {
+    let base = argv0.and_then(|arg| Path::new(arg).file_name()).and_then(OsStr::to_str);
+    ["claude", "codex"].into_iter().find(|&label| name == label || base == Some(label))
+}
+
 /// The linked worktree a process runs in. Made by `project::linked_worktree`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[derive(Serialize, Deserialize)]
@@ -392,5 +400,28 @@ mod tests {
         assert!(should_carry(false, NameSignal::ClaudeCodeVar));
         assert!(should_carry(false, NameSignal::CodexFolder));
         assert!(!should_carry(false, NameSignal::None));
+    }
+
+    // agent_label
+
+    #[test]
+    fn label_by_name() {
+        assert_eq!(agent_label("claude", None), Some("claude"));
+        assert_eq!(agent_label("codex", None), Some("codex"));
+    }
+
+    #[test]
+    fn label_by_argv0_basename() {
+        assert_eq!(agent_label("node", Some("/usr/local/bin/claude")), Some("claude"));
+        assert_eq!(agent_label("node", Some("claude")), Some("claude"));
+        assert_eq!(agent_label("node", Some("/opt/x/codex")), Some("codex"));
+    }
+
+    #[test]
+    fn label_none() {
+        assert_eq!(agent_label("node", Some("node")), None);
+        assert_eq!(agent_label("claude-helper", None), None);
+        assert_eq!(agent_label("node", Some("/usr/local/bin/claude-helper")), None);
+        assert_eq!(agent_label("node", None), None);
     }
 }

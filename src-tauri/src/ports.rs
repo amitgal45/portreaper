@@ -38,13 +38,14 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use listeners::{Listener, SocketState};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, Uid, UpdateKind, Users};
 use thiserror::Error;
 
+use crate::agent::{AgentInfo, EnvSignals};
 use crate::docker::Container;
 use crate::model::{
     BindScope, Category, LaunchdJob, PortEntry, ProcessNode, ProjectInfo, ProjectKind, Protocol,
@@ -254,6 +255,7 @@ pub(crate) fn listing() -> Result<Listing, PortsError> {
                 framework,
                 container: None,
                 launchd: None,
+                agent: None,
             };
             apply_launchd(&mut entry, launchd_of(socket.pid, d.exe.as_deref()));
             entry
@@ -314,6 +316,7 @@ pub(crate) fn listing() -> Result<Listing, PortsError> {
             framework,
             container: None,
             launchd: None,
+            agent: None,
         });
         details.insert(p, d);
     }
@@ -325,6 +328,8 @@ pub(crate) fn listing() -> Result<Listing, PortsError> {
     // After the containers, which protect Docker's entries, and before any caller leaves the
     // hidden ports out: every surface, every kill and the hidden filter see pid-wide protection.
     protect_whole_pids(&mut entries);
+    // #26: last, on the rows that are listed, so the extra reads cover port rows only.
+    attach_agents(&mut entries, &mut system);
     let argv = details.into_iter().filter(|(_, d)| !d.argv.is_empty()).map(|(pid, d)| (pid, d.argv)).collect();
     Ok(Listing { entries, argv })
 }
@@ -725,6 +730,130 @@ impl ProcessDetails {
     }
 }
 
+/// #26: which agent each row belongs to ([`AgentInfo`]), for the rows' own pids only.
+///
+/// The environment is read in a table of its own ([`env_signals`]) and never in `system`, whose
+/// refreshes leave it out. Names and argv[0] of the rows' parents (at most [`MAX_TREE_HOPS`]) and
+/// of each `CLAUDE_PID` come from `system`, refreshed for those pids only. A row with no cwd, or
+/// one whose process cannot be read, gets `agent: None` or the facts that could be read; never a
+/// panic and never a guess.
+fn attach_agents(entries: &mut [PortEntry], system: &mut System) {
+    let mut row_pids: Vec<Pid> = entries.iter().map(|e| Pid::from_u32(e.pid)).collect();
+    row_pids.sort_unstable();
+    row_pids.dedup();
+    if row_pids.is_empty() {
+        return;
+    }
+    let signals = env_signals(&row_pids);
+
+    // Parents and CLAUDE_PID targets: argv[0] (Claude Code from npm runs as `node`, H3) and
+    // whether a CLAUDE_PID is still there.
+    let mut named: Vec<Pid> = signals.values().filter_map(|s| s.claude_pid).map(Pid::from_u32).collect();
+    for &pid in &row_pids {
+        named.extend(ancestors(system, pid.as_u32()).into_iter().map(Pid::from_u32));
+    }
+    named.sort_unstable();
+    named.dedup();
+    if !named.is_empty() {
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&named),
+            true,
+            ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+        );
+    }
+
+    let codex_home = codex_home();
+    let system: &System = system;
+    let mut by_pid: HashMap<u32, Option<AgentInfo>> = HashMap::new();
+    for entry in entries.iter_mut() {
+        let env = signals.get(&entry.pid).copied().unwrap_or_default();
+        entry.agent = by_pid
+            .entry(entry.pid)
+            .or_insert_with(|| agent_of(entry.pid, entry.cwd.as_deref(), &env, system, &codex_home))
+            .clone();
+    }
+}
+
+/// One row's agent data, from facts already read. `None` without a cwd: neither a worktree nor a
+/// folder convention can be told, and "gone" cannot be told from "unknown".
+fn agent_of(pid: u32, cwd: Option<&str>, env: &EnvSignals, system: &System, codex_home: &Path) -> Option<AgentInfo> {
+    let cwd = Path::new(cwd?);
+    let worktree = crate::project::linked_worktree(cwd);
+    let (kind, name_signal) = crate::agent::agent_name(env, cwd, codex_home);
+    if !crate::agent::should_carry(worktree.is_some(), name_signal) {
+        return None;
+    }
+    let pid_name = |p: u32| system.process(Pid::from_u32(p)).map(label_or_name);
+    let ancestor_names: Vec<String> = ancestors(system, pid)
+        .into_iter()
+        .filter_map(|p| system.process(Pid::from_u32(p)))
+        .filter_map(|p| agent_label_of(p).map(str::to_string))
+        .collect();
+    // Gone only when the filesystem says so; a folder we may not read is not "gone".
+    let cwd_exists = !matches!(cwd.try_exists(), Ok(false));
+    let (state, state_signal) = crate::agent::agent_state(env, pid_name, &ancestor_names, cwd_exists);
+    Some(AgentInfo { kind, name_signal, state, state_signal, worktree })
+}
+
+/// H1: each row's environment, scanned for the three names and dropped. The blocks live only in
+/// `scratch`, a table made for this one read and dropped when this returns; only the
+/// [`EnvSignals`] leave. A process whose environment cannot be read gives no signals.
+fn env_signals(pids: &[Pid]) -> HashMap<u32, EnvSignals> {
+    let mut scratch = System::new();
+    scratch.refresh_processes_specifics(
+        ProcessesToUpdate::Some(pids),
+        true,
+        ProcessRefreshKind::nothing().with_environ(UpdateKind::Always),
+    );
+    pids.iter()
+        .filter_map(|&pid| {
+            let process = scratch.process(pid)?;
+            Some((pid.as_u32(), crate::agent::scan_env(process.environ().iter().map(|var| var.as_os_str()))))
+        })
+        .collect()
+}
+
+/// `pid`'s parents, nearest first, at most [`MAX_TREE_HOPS`], stopping before pid 1 (H3: parent 1
+/// is never a signal) and at a loop.
+fn ancestors(system: &System, pid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut current = pid;
+    while out.len() < MAX_TREE_HOPS {
+        match parent_of(system, current) {
+            Some(parent) if parent > 1 && parent != current && parent != pid && !out.contains(&parent) => {
+                out.push(parent);
+                current = parent;
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// `claude` or `codex` by the process's name or its argv[0] (`agent::agent_label`).
+fn agent_label_of(process: &sysinfo::Process) -> Option<&'static str> {
+    let name = process.name().to_string_lossy();
+    let argv0 = process.cmd().first().map(|arg| arg.to_string_lossy());
+    crate::agent::agent_label(&name, argv0.as_deref())
+}
+
+/// What `agent::agent_state` compares a `CLAUDE_PID` against: the label, else the process name.
+fn label_or_name(process: &sysinfo::Process) -> String {
+    match agent_label_of(process) {
+        Some(label) => label.to_string(),
+        None => process.name().to_string_lossy().into_owned(),
+    }
+}
+
+/// PortReaper's own `$CODEX_HOME`, else `$HOME/.codex` (H4). Read once per listing. Empty when
+/// neither is set: `agent::agent_name` takes no Codex folder from a relative path.
+fn codex_home() -> PathBuf {
+    match std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+        Some(home) => PathBuf::from(home),
+        None => std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| Path::new(&h).join(".codex")).unwrap_or_default(),
+    }
+}
+
 fn path_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
@@ -998,6 +1127,7 @@ mod tests {
             framework,
             container: None,
             launchd: None,
+            agent: None,
         }
     }
 
