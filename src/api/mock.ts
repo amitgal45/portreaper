@@ -180,13 +180,14 @@ export const MOCK_ENTRIES: PortEntry[] = [
       branch: "amit/TR-120-hero",
       tool: "vite",
     },
-    // #26: a Codex worktree, named by its folder under $CODEX_HOME/worktrees, whose folder is gone.
+    // #26: a Codex worktree, named by its folder under $CODEX_HOME/worktrees, whose folder is gone,
+    // so worktree is null: with the folder removed its .git is gone and Rust cannot read the fields.
     agent: {
       kind: "codex",
       nameSignal: "codexFolder",
       state: "leftBehind",
       stateSignal: "cwdGone",
-      worktree: { name: "hero-copy", branch: "codex/hero-copy", ...MOCK_AGENT_REPO },
+      worktree: null,
     },
   }),
   entry({

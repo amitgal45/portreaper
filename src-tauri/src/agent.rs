@@ -6,9 +6,6 @@
 //! names `CLAUDECODE`, `CLAUDE_CODE_SESSION_ID` and `CLAUDE_PID`, plus the value of `CLAUDE_PID`,
 //! are kept: every other entry is dropped where it is scanned and never copied or formatted.
 
-// The wiring into `ports.rs` and the contract in `model.rs` come in the next task.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::ffi::OsStr;
 use std::path::{Component, Path};
 
@@ -156,6 +153,47 @@ pub fn agent_state(
 /// Whether a row gets agent data at all (H4).
 pub fn should_carry(worktree: bool, name: NameSignal) -> bool {
     worktree || name != NameSignal::None
+}
+
+/// The cwd as the rules see it: an empty one (`Some("")`) is no cwd, not a folder that is gone.
+pub fn known_cwd(cwd: Option<&Path>) -> Option<&Path> {
+    cwd.filter(|path| !path.as_os_str().is_empty())
+}
+
+/// The name a row would get: from the environment and the cwd's folder, or from the environment
+/// only when there is no cwd (an empty path has no components, so no folder rule can match it).
+pub fn row_name(env: &EnvSignals, cwd: Option<&Path>, codex_home: &Path) -> (AgentKind, NameSignal) {
+    agent_name(env, known_cwd(cwd).unwrap_or(Path::new("")), codex_home)
+}
+
+/// Whether a row gets agent data, from facts already read: the cheap half of [`agent_info`], so
+/// the caller can skip the ancestor walk for rows that will carry nothing.
+pub fn row_carries(env: &EnvSignals, cwd: Option<&Path>, worktree: bool, codex_home: &Path) -> bool {
+    let worktree = worktree && known_cwd(cwd).is_some();
+    should_carry(worktree, row_name(env, cwd, codex_home).1)
+}
+
+/// One row's agent data, from facts the caller has read (no syscalls here): the name, whether the
+/// row carries agent data at all (H4), and its state. With no cwd (`None` or empty) there is no
+/// worktree and the cwd counts as existing: what is unknown is never "gone".
+pub fn agent_info(
+    env: &EnvSignals,
+    cwd: Option<&Path>,
+    worktree: Option<WorktreeInfo>,
+    cwd_exists: bool,
+    codex_home: &Path,
+    pid_name: impl Fn(u32) -> Option<String>,
+    ancestor_names: &[String],
+) -> Option<AgentInfo> {
+    let has_cwd = known_cwd(cwd).is_some();
+    let worktree = worktree.filter(|_| has_cwd);
+    let cwd_exists = cwd_exists || !has_cwd;
+    let (kind, name_signal) = row_name(env, cwd, codex_home);
+    if !should_carry(worktree.is_some(), name_signal) {
+        return None;
+    }
+    let (state, state_signal) = agent_state(env, pid_name, ancestor_names, cwd_exists);
+    Some(AgentInfo { kind, name_signal, state, state_signal, worktree })
 }
 
 /// The agent a process is, by its own name or the basename of its argv[0] (H3, Keren): the npm
@@ -400,6 +438,73 @@ mod tests {
         assert!(should_carry(false, NameSignal::ClaudeCodeVar));
         assert!(should_carry(false, NameSignal::CodexFolder));
         assert!(!should_carry(false, NameSignal::None));
+    }
+
+    // agent_info
+
+    fn wt(name: &str) -> WorktreeInfo {
+        WorktreeInfo { name: name.into(), branch: Some(format!("worktree-{name}")), main_root: "/Users/amit/dev/shop".into(), repo: "shop".into() }
+    }
+
+    fn info(env: &EnvSignals, cwd: Option<&str>, worktree: Option<WorktreeInfo>, cwd_exists: bool, pid_name: impl Fn(u32) -> Option<String>, ancestors: &[String]) -> Option<AgentInfo> {
+        agent_info(env, cwd.map(Path::new), worktree, cwd_exists, &codex_home(), pid_name, ancestors)
+    }
+
+    #[test]
+    fn info_no_cwd_env_and_claude_pid_alive() {
+        // No cwd: the name from the environment only; worktree and cwd_exists are ignored.
+        let got = info(&env(true, false, Some(4242)), None, Some(wt("x")), false, alive_as("claude"), &[]);
+        let want = AgentInfo { kind: AgentKind::ClaudeCode, name_signal: NameSignal::ClaudeCodeVar, state: AgentState::Working, state_signal: StateSignal::ClaudePidAlive, worktree: None };
+        assert_eq!(got, Some(want));
+    }
+
+    #[test]
+    fn info_no_cwd_counts_as_existing() {
+        // Unknown is never "gone": no cwd, no CLAUDE_PID, no ancestor = Unknown, not LeftBehind.
+        let got = info(&env(false, true, None), None, None, false, |_| None, &[]).unwrap();
+        assert_eq!((got.kind, got.name_signal), (AgentKind::ClaudeCode, NameSignal::ClaudeSessionVar));
+        assert_eq!((got.state, got.state_signal), (AgentState::Unknown, StateSignal::None));
+    }
+
+    #[test]
+    fn info_no_cwd_no_env() {
+        assert_eq!(info(&NONE, None, None, true, |_| None, &names(&["claude"])), None);
+        assert_eq!(info(&env(false, false, Some(4242)), None, None, true, alive_as("claude"), &[]), None);
+    }
+
+    #[test]
+    fn info_empty_cwd_is_no_cwd() {
+        assert_eq!(info(&NONE, Some(""), Some(wt("x")), false, |_| None, &[]), None);
+        let got = info(&env(true, false, None), Some(""), Some(wt("x")), false, |_| None, &[]).unwrap();
+        assert_eq!(got.worktree, None);
+        assert_eq!((got.state, got.state_signal), (AgentState::Unknown, StateSignal::None));
+    }
+
+    #[test]
+    fn info_gone_claude_folder() {
+        let got = info(&NONE, Some("/Users/amit/dev/shop/.claude/worktrees/x"), None, false, |_| None, &names(&["launchd"]));
+        let want = AgentInfo { kind: AgentKind::ClaudeCode, name_signal: NameSignal::ClaudeFolder, state: AgentState::LeftBehind, state_signal: StateSignal::CwdGone, worktree: None };
+        assert_eq!(got, Some(want));
+    }
+
+    #[test]
+    fn info_linked_worktree_no_signal() {
+        let got = info(&NONE, Some("/Users/amit/dev/wt-a"), Some(wt("wt-a")), true, |_| None, &[]);
+        let want = AgentInfo { kind: AgentKind::Worktree, name_signal: NameSignal::None, state: AgentState::Unknown, state_signal: StateSignal::None, worktree: Some(wt("wt-a")) };
+        assert_eq!(got, Some(want));
+    }
+
+    #[test]
+    fn info_main_checkout_with_claudecode() {
+        let got = info(&env(true, false, None), Some("/Users/amit/dev/shop"), None, true, |_| None, &names(&["zsh", "claude"])).unwrap();
+        assert_eq!(got.worktree, None);
+        assert_eq!((got.kind, got.name_signal), (AgentKind::ClaudeCode, NameSignal::ClaudeCodeVar));
+        assert_eq!((got.state, got.state_signal), (AgentState::Working, StateSignal::Ancestor));
+    }
+
+    #[test]
+    fn info_plain_folder_no_signal() {
+        assert_eq!(info(&NONE, Some("/Users/amit/dev/shop"), None, false, |_| None, &names(&["claude"])), None);
     }
 
     // agent_label

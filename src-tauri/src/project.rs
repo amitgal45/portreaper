@@ -267,7 +267,6 @@ fn linked_git_dir(dot_git: &Path) -> Option<PathBuf> {
 
 /// The linked git worktree `cwd` is in (#26), or `None` for a main checkout, a submodule, or no
 /// repository at all.
-#[cfg_attr(not(test), allow(dead_code))] // Wired into ports.rs by the next task.
 pub fn linked_worktree(cwd: &Path) -> Option<WorktreeInfo> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     linked_worktree_in(cwd, home.as_deref())
