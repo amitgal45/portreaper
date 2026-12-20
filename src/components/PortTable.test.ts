@@ -130,6 +130,9 @@ describe("PortTable: frame and empty states", () => {
     const watching = mountTable({ query: "   ", category: "watching" });
     expect(watching.text()).toContain("No watched ports.");
     expect(watching.text()).not.toContain("No ports match");
+    const dev = mountTable({ query: "   ", category: "dev" });
+    expect(dev.text()).toContain("Nothing in this filter.");
+    expect(dev.text()).not.toContain("No ports match");
   });
 
   it("says No watched ports. under the watching filter", () => {
@@ -185,9 +188,10 @@ describe("PortTable: free rows", () => {
 
   it('counts "1 port" for one free row and "2 ports" for two', () => {
     const one = mountTable({ category: "watching", freeRows: [free(3000)] });
-    expect(freeSection(one).get(".tabular-nums").text()).toBe("1 port");
+    // The count is the last span of the section's header, the section's first child div.
+    expect(freeSection(one).get(":scope > div:first-child > span:last-child").text()).toBe("1 port");
     const two = mountTable({ category: "watching", freeRows: [free(3000), free(5353, { protocol: "udp" })] });
-    expect(freeSection(two).get(".tabular-nums").text()).toBe("2 ports");
+    expect(freeSection(two).get(":scope > div:first-child > span:last-child").text()).toBe("2 ports");
   });
 
   it("shows each port, udp only for udp, — free — on every row and · was <name> only with a name", () => {
