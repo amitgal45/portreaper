@@ -30,6 +30,7 @@
 //! applied at every launch after the first-run rule.
 
 use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 use tauri::{AppHandle, Emitter, Manager};
@@ -154,6 +155,42 @@ pub fn load(app: &AppHandle) -> Settings {
     };
     let entries: Map<String, Value> = store.entries().into_iter().collect();
     merge_defaults(&Value::Object(entries))
+}
+
+/// The bundle identifier, as `tauri.conf.json` has it: the store's folder under the app data
+/// directory. A test pins the two together.
+pub const IDENTIFIER: &str = "dev.amitgal.portreaper";
+
+/// Where the store file is on macOS for the user whose home is `home`: what `tauri-plugin-store`
+/// resolves [`STORE_FILE`] to there.
+pub fn store_path(home: &Path) -> PathBuf {
+    home.join("Library").join("Application Support").join(IDENTIFIER).join(STORE_FILE)
+}
+
+/// The hidden ports in a store file's text, by the same rule as [`load`] ([`merge_defaults`]).
+/// Text that is not JSON is an error; JSON of any shape is a store.
+pub fn hidden_ports_in(text: &str) -> Result<Vec<u16>, String> {
+    let stored: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    Ok(merge_defaults(&stored).hidden_ports)
+}
+
+/// The hidden ports as the app stored them, read from the file itself: the command line
+/// (`crate::cli`) runs without Tauri and so without the store plugin. It only reads. No file
+/// (the app never ran, or nothing was ever stored) hides nothing; a file that cannot be read or
+/// parsed is an error that names it. Nothing is hidden where the path is not known (not macOS).
+pub fn hidden_ports_from_disk() -> Result<Vec<u16>, String> {
+    if !cfg!(target_os = "macos") {
+        return Ok(Vec::new());
+    }
+    let Some(home) = std::env::var_os("HOME") else {
+        return Ok(Vec::new());
+    };
+    let path = store_path(Path::new(&home));
+    match std::fs::read_to_string(&path) {
+        Ok(text) => hidden_ports_in(&text).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
 }
 
 /// Writes every field of `settings` to the store and saves it. Other keys (`firstRunDone`) stay.
@@ -361,6 +398,30 @@ mod tests {
         assert!(!should_enable_autostart(true, true), "a dev build would register the debug binary");
         assert!(!should_enable_autostart(false, false), "not the first run: the user's choice stands");
         assert!(!should_enable_autostart(false, true));
+    }
+
+    #[test]
+    fn the_command_line_reads_the_hidden_ports_from_the_store_file() {
+        assert_eq!(
+            hidden_ports_in(r#"{ "firstRunDone": true, "hiddenPorts": [7000, 0, 5000, 7000] }"#),
+            Ok(vec![5000, 7000]),
+            "normalized as `load` does"
+        );
+        assert_eq!(hidden_ports_in(r#"{ "firstRunDone": true }"#), Ok(vec![]), "a store without the key hides nothing");
+        assert_eq!(hidden_ports_in(r#"{ "hiddenPorts": "5000" }"#), Ok(vec![]), "a wrong shape costs only its field");
+        assert_eq!(hidden_ports_in("[]"), Ok(vec![]), "not an object: an empty store");
+        assert!(hidden_ports_in("{ not json").is_err());
+        assert!(hidden_ports_in("").is_err());
+    }
+
+    #[test]
+    fn the_store_path_is_the_app_data_directory_of_the_bundle_identifier() {
+        let conf: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(conf["identifier"], IDENTIFIER, "tauri.conf.json and settings::IDENTIFIER name one folder");
+        assert_eq!(
+            store_path(Path::new("/Users/ada")),
+            Path::new("/Users/ada/Library/Application Support/dev.amitgal.portreaper/settings.json")
+        );
     }
 
     #[test]

@@ -275,21 +275,43 @@ fn kill_listed(
         info(format_args!("pid {pid} holds no port the list knows; killing it unrecorded"));
         return crate::kill::kill(&KillRequest { pid, force, started_at });
     };
-    let mut containers: Vec<&PortEntry> = picked.iter().copied().filter(|e| e.container.is_some()).collect();
-    containers.sort_by_key(|e| e.container.as_deref());
-    containers.dedup_by_key(|e| e.container.clone());
-    match containers.as_slice() {
-        [] => crate::taskline::kill_recorded(app, listing, first, force, started_at, kind),
-        [entry] => crate::taskline::stop_recorded(app, entry, entry.container.as_deref().unwrap_or_default(), force),
-        several => {
-            let names: Vec<&str> = several.iter().filter_map(|e| e.container.as_deref()).collect();
-            let reason = format!(
-                "it publishes {} containers ({}) under one pid; use Free a port on the port you mean",
-                names.len(),
-                names.join(", ")
-            );
-            crate::taskline::stop_refused(app, first, reason)
+    match kill_step(&picked) {
+        KillStep::Signal => crate::taskline::kill_recorded(app, listing, first, force, started_at, kind),
+        KillStep::StopContainer(name) => {
+            // The first picked entry of that container: the one the Taskline describes.
+            let entry = picked.iter().copied().find(|e| e.container.as_deref() == Some(name.as_str())).unwrap_or(first);
+            crate::taskline::stop_recorded(app, entry, &name, force)
         }
+        KillStep::Refuse(reason) => crate::taskline::stop_refused(app, first, reason),
+    }
+}
+
+/// What killing one pid's `picked` entries means ([`kill_listed`], and the command line's
+/// `cli::run_free`, which has no `AppHandle` and records nothing).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KillStep {
+    /// A process of its own: signal the pid.
+    Signal,
+    /// Docker's backend publishing this one container: stop the container, signal nothing.
+    StopContainer(String),
+    /// Several containers under the one pid: nobody can say which was meant. The reason.
+    Refuse(String),
+}
+
+/// The decision of [`kill_listed`], pure: no container among `picked` is a signal, one container
+/// is a stop, several are refused by name.
+pub(crate) fn kill_step(picked: &[&PortEntry]) -> KillStep {
+    let mut names: Vec<&str> = picked.iter().filter_map(|e| e.container.as_deref()).collect();
+    names.sort_unstable();
+    names.dedup();
+    match names.as_slice() {
+        [] => KillStep::Signal,
+        [name] => KillStep::StopContainer((*name).to_string()),
+        several => KillStep::Refuse(format!(
+            "it publishes {} containers ({}) under one pid; use Free a port on the port you mean",
+            several.len(),
+            several.join(", ")
+        )),
     }
 }
 
@@ -464,6 +486,26 @@ mod tests {
             assert!(refused(&plan[0].1).contains("not the process you chose"));
         }
         drop(listener);
+    }
+
+    #[test]
+    fn kill_step_signals_a_process_stops_one_container_and_refuses_several() {
+        let published = |port, name: &str| PortEntry { container: Some(name.into()), ..entry(port, 10, false, true) };
+        let plain = entry(3000, 10, false, false);
+        assert_eq!(kill_step(&[&plain]), KillStep::Signal);
+        assert_eq!(kill_step(&[]), KillStep::Signal, "nothing picked: the caller signals the pid it named");
+
+        // One container, on TCP and UDP of the same port: still one stop.
+        let (tcp, udp) = (published(5432, "db"), PortEntry { protocol: Protocol::Udp, ..published(5432, "db") });
+        assert_eq!(kill_step(&[&tcp, &udp]), KillStep::StopContainer("db".into()));
+        // A port of the backend's own next to a container's: the container is what gets stopped.
+        assert_eq!(kill_step(&[&plain, &tcp]), KillStep::StopContainer("db".into()));
+
+        let web = published(8080, "web");
+        assert_eq!(
+            kill_step(&[&web, &tcp]),
+            KillStep::Refuse("it publishes 2 containers (db, web) under one pid; use Free a port on the port you mean".into())
+        );
     }
 
     #[test]
