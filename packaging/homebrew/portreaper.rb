@@ -24,6 +24,9 @@ cask "portreaper" do
   depends_on macos: :monterey
 
   app "PortReaper.app"
+  # The app's own executable is the command line too (`portreaper list`, `portreaper 3000`): with
+  # an argument it never opens the app. Linked into `$(brew --prefix)/bin`.
+  binary "#{appdir}/PortReaper.app/Contents/MacOS/portreaper"
 
   zap trash: [
     "~/Library/Application Support/dev.amitgal.portreaper",

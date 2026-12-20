@@ -14,8 +14,12 @@ Part of: PortReaper (`~/work/portreaper`). Startup-wide rules come from the pare
   Browser tests: `pnpm e2e` (Playwright, WebKit + Chromium, against the mock on port 1430; 1420 is the app's).
 - Layout:
   - `src-tauri/src/model.rs` ⇄ `src/types.ts` — the contract. Change both in one commit.
-  - `src-tauri/src/{ports,kill,project,tray,shortcuts}.rs` — one module per work package;
-    `lib.rs` wires them and registers every plugin; `commands.rs` is the thin invoke layer.
+  - `src-tauri/src/{ports,kill,project,tray,shortcuts}.rs` — one module per work package (the
+    full list is in `lib.rs`'s header); `lib.rs` wires them and registers every plugin;
+    `commands.rs` is the thin invoke layer.
+  - `src-tauri/src/cli.rs` — the command line (`portreaper list`, `portreaper <port>`; WP-24). It
+    is the app's own executable: `main.rs` asks `cli::dispatch` first, and only a launch with no
+    argument starts Tauri. It has no `AppHandle`, so no store plugin and no Taskline.
   - `src/api/` — `tauri.ts` (real), `mock.ts` (browser and tests), `index.ts` picks one.
   - `src/components/`, `src/composables/` — the UI (WP-3).
 - Landmines:
@@ -23,6 +27,13 @@ Part of: PortReaper (`~/work/portreaper`). Startup-wide rules come from the pare
     kill a pid it did not create.
   - `kill.rs` must refuse pid 0, pid 1 and its own pid before sending any signal. A permission
     error is `Refused`, not `Failed`.
+  - Any argument makes the executable the command line, never the app (`cli::cli_args`; only
+    macOS's own `-psn_…` is dropped). Do not start the app with an argument (autostart, a
+    relaunch, a deep link) without teaching `cli::cli_args` about it first, or that launch
+    prints usage and exits.
+  - The command line kills by port number only, and a protected process only after its name was
+    typed in a terminal: that answer is the one writer of `KillTarget::confirmed` there. Never
+    add a flag that sets it.
   - The title bar is hidden (`titleBarStyle: Overlay`): the top strip of the UI must carry
     `data-tauri-drag-region` or the window cannot be moved.
   - A new plugin goes in three places: `Cargo.toml`, `lib.rs`, `capabilities/default.json`.

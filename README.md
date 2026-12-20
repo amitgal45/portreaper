@@ -84,8 +84,9 @@ query, hides the strip.
   sends SIGKILL at once. "Kill all" frees a whole project.
 - **Guards.** It never signals pid 0, pid 1 or itself. Databases, Docker, system daemons,
   launchd jobs that may start again and other users' processes are protected and ask a second
-  time before dying, in the window and in the strip alike. A process protected on one of its
-  ports asks on all of them, since a kill takes the whole process.
+  time before dying, in the window and in the strip alike; the command line asks for the
+  process's name. A process protected on one of its ports asks on all of them, since a kill
+  takes the whole process.
 - **Hidden ports.** Some ports are always there and never the one you want to free: macOS's
   AirPlay Receiver listens on 5000 and 7000. Add a port in Preferences → General → Hidden ports,
   or choose "Hide :5000" in a row's menu. A hidden port is left out of the list, the search, ⌘⇧K, the menu
@@ -101,6 +102,46 @@ query, hides the strip.
 - **Nothing leaves the machine.** No analytics, no crash reporting. The one network request is
   the update check (below), and it carries nothing about you.
 
+## From the terminal
+
+The app's own executable is also a command, `portreaper` (from 0.7.0). It opens no window, and
+it works whether or not the app is running.
+
+```console
+$ portreaper list
+PORT   PROJECT          PROCESS         PID    NOTES
+3000   shop-api (main)  node · Next.js  48213
+5173   —                node · Vite     51022  zombie
+5432   —                postgres        612    protected
+
+$ portreaper 3000
+:3000  shop-api (main)  node · Next.js  pid 48213  ~/work/shop-api
+Kill it? [y/N] y
+Freed :3000 · node (48213) · shop-api.
+```
+
+- `portreaper list` prints what the window shows: the same project detection (`—` when it is not
+  sure), the hidden ports left out (`--all` brings them back).
+- `portreaper <port>` shows what holds the port, asks, and frees it: SIGTERM, up to 3 s, then
+  SIGKILL. `--yes` skips the question, `--force` sends SIGKILL at once, `--dry-run` only looks.
+  With no terminal to ask in and no `--yes`, it kills nothing.
+- **A protected process asks twice, and only in a terminal.** After the first question it asks
+  for the process's name (a container's name for a container, which is then stopped with
+  `docker stop`, not Docker Desktop). Only the name itself, typed, goes ahead. `--yes` answers
+  the first question and never the second, and no flag, pipe or `--json` supplies the name, so a
+  script cannot kill your database. A program that drives a terminal and types the name can:
+  the second question guards against reflex, not against intent.
+- It frees a port by number and nothing else: no kill by pid or by name, no portless (`stdio`)
+  leftovers, one port at a time. Before any signal it lists again, and a port that changed hands
+  while the question stood is refused, as in the app.
+- `--json` prints one JSON document on stdout and never asks (with a port: add `--yes` or
+  `--dry-run`). Command lines can hold secrets, so both outputs leave them out unless you pass
+  `--command`. Whatever you pipe the output into gets what is in it.
+- Exit codes: `0` done (listed, the port was already free, or every holder is gone), `1` something
+  failed, `2` wrong arguments, `3` nothing killed, by your choice or by a guard.
+- A kill from the terminal is not in the app's Taskline and cannot be relaunched from it: the
+  Taskline lives in the running app.
+
 ## How it compares
 
 PortReaper next to what you would otherwise use: LeftOpen (a macOS app that lists TCP listeners
@@ -115,7 +156,7 @@ by project), `lsof -i` and `kill` in a terminal, the `kill-port` npm package, an
 | One global shortcut to free the port in your way | ⌘⇧K | No | No | No | No |
 | Docker | Names the container and stops it instead of killing Docker Desktop | Labels Docker's listeners only | No | No | No |
 | UDP | Yes | No (TCP only) | Yes | Yes | n/a |
-| A CLI | No (planned) | Yes (`leftopen`) | Yes | Yes | No |
+| A CLI | Yes (`portreaper list`, `portreaper 3000`; protected processes ask for their name) | Yes (`leftopen`) | Yes | Yes | No |
 | History of what was killed, and relaunch | Yes (this session) | No | No | No | No |
 | Start a project that is not running | No (Relaunch brings back what it killed) | Yes, including `.claude/launch.json` | No | No | No |
 | Updates | Installs signed updates itself | Checks daily and shows the `brew upgrade` command | Ships with macOS | Through npm | Ships with macOS |
@@ -131,8 +172,9 @@ Other tools for the same problem:
 
 - **[Port Kill](https://github.com/treadiehq/port-kill)** finds and frees ports on macOS, Linux and
   Windows, locally or over SSH, from a CLI and a macOS status bar app, and also manages dev caches
-  and starts and orchestrates services. PortReaper is macOS only and has no CLI; it shows the
-  project and git branch behind each port, and the leftovers that hold no port.
+  and starts and orchestrates services. PortReaper is macOS only, and its command line lists
+  ports and frees one by number; it shows the project and git branch behind each port, and the
+  leftovers that hold no port.
 - **[cc-reaper](https://github.com/theQuert/cc-reaper)** and scripts like
   **[claude-cleanup](https://github.com/qazaqninja/claude-cleanup)**,
   **[mcp-cleanup](https://github.com/radu2lupu/mcp-cleanup)** and
@@ -170,7 +212,11 @@ other tools above, from their READMEs. Corrections welcome:
 brew install --cask amitgal45/tap/portreaper
 ```
 
-Every release updates the cask, and the cask pins the DMG's SHA-256.
+Every release updates the cask, and the cask pins the DMG's SHA-256. From 0.7.0 the cask also
+links the `portreaper` command ([From the terminal](#from-the-terminal)). If you installed an
+earlier version with Homebrew and it has updated itself since, run
+`brew reinstall --cask portreaper` once to get the link: plain `brew upgrade` skips an app that
+updates itself.
 
 ### Direct Download
 
@@ -199,6 +245,13 @@ open src-tauri/target/release/bundle/macos/PortReaper.app
 
 CI (`.github/workflows/ci.yml`) builds an unsigned `.app` for every push to `main` and every pull
 request; download it from the workflow run (`PortReaper-macos-unsigned`).
+
+To use the `portreaper` command with a downloaded build (0.7.0 or later), link the app's
+executable into a directory on your `PATH`:
+
+```bash
+sudo ln -s /Applications/PortReaper.app/Contents/MacOS/portreaper /usr/local/bin/portreaper
+```
 
 ## Updates
 
@@ -255,7 +308,9 @@ in `~/Library/LaunchAgents` for its KeepAlive, and checks whether `/System/Libra
 has a plist by the job's name (only that it exists). It reads them to show them and to find the
 project. None of it is sent anywhere: the only network request the core makes is the update
 check, a GET of the latest release's `latest.json` on GitHub (see Updates); the UI is bundled
-with the app and loads nothing remote, and there is no analytics SDK.
+with the app and loads nothing remote, and there is no analytics SDK. The `portreaper` command
+reads the same and makes no network request at all; it prints to your terminal, and where that
+output goes next is up to what you pipe it into.
 
 **Why does it not ask for sudo?**
 Your own processes can be listed and signalled by your own user, and a dev server is your own

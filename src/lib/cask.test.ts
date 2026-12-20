@@ -44,6 +44,19 @@ describe("the cask template", () => {
     expect(lines(template, "url").map((line) => line.trim())).toContain(`url "${url}"`);
   });
 
+  it("links the app's own executable as the `portreaper` command", () => {
+    // The Cargo package name is the executable's: `Contents/MacOS/portreaper`, as tauri.conf.json
+    // sets no `mainBinaryName`. With an argument it is the command line (src-tauri/src/cli.rs).
+    const cargo = readFileSync(resolve(root, "src-tauri/Cargo.toml"), "utf8");
+    expect(cargo).toMatch(/^\[package\]\nname = "portreaper"$/m);
+    const conf = JSON.parse(readFileSync(resolve(root, "src-tauri/tauri.conf.json"), "utf8"));
+    expect(conf.mainBinaryName).toBeUndefined();
+    expect(lines(template, "app").map((line) => line.trim())).toEqual(['app "PortReaper.app"']);
+    expect(lines(template, "binary").map((line) => line.trim())).toEqual([
+      'binary "#{appdir}/PortReaper.app/Contents/MacOS/portreaper"',
+    ]);
+  });
+
   it("names the minimum macOS as a symbol, the form Homebrew 7 reads without a deprecation warning", () => {
     expect(lines(template, "depends_on").map((line) => line.trim())).toEqual(["depends_on macos: :monterey"]);
   });
