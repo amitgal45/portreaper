@@ -873,6 +873,7 @@ mod tests {
             framework: None,
             container: None,
             launchd: None,
+            agent: None,
         }
     }
 

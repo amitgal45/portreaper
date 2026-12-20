@@ -531,6 +531,7 @@ mod tests {
             framework: Some("Next.js".into()),
             container: None,
             launchd: None,
+            agent: None,
         }
     }
 

@@ -10,6 +10,7 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use crate::agent::WorktreeInfo;
 use crate::model::{ProjectInfo, ProjectKind};
 
 /// How many directories a walk visits, the start included: twelve levels up. Deep enough for any
@@ -262,6 +263,64 @@ fn linked_git_dir(dot_git: &Path) -> Option<PathBuf> {
     } else {
         Some(dot_git.parent()?.join(target))
     }
+}
+
+/// The linked git worktree `cwd` is in (#26), or `None` for a main checkout, a submodule, or no
+/// repository at all.
+pub fn linked_worktree(cwd: &Path) -> Option<WorktreeInfo> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    linked_worktree_in(cwd, home.as_deref())
+}
+
+/// `linked_worktree` with the home directory as a parameter, so tests can make one up.
+///
+/// The nearest `.git` at or above `cwd` (the walk `read_branch` does) must be a file whose
+/// `gitdir:` folder holds a `commondir` file: that is what `git worktree add` writes, and what a
+/// submodule's git directory lacks. `commondir` names `<main>/.git`, relative to the gitdir or
+/// absolute; the main checkout is its parent. A common dir not named `.git` (a bare repository)
+/// has no main checkout to name, so it is `None` rather than a guess.
+pub(crate) fn linked_worktree_in(cwd: &Path, home: Option<&Path>) -> Option<WorktreeInfo> {
+    let dot_git = walk(cwd, home).map(|dir| dir.join(".git")).find(|path| path.exists())?;
+    if !dot_git.is_file() {
+        return None;
+    }
+    let git_dir = normalize(&linked_git_dir(&dot_git)?);
+    let common = read_small(&git_dir.join("commondir"))?;
+    let common = Path::new(common.lines().next()?.trim());
+    if common.as_os_str().is_empty() {
+        return None;
+    }
+    let common = normalize(&if common.is_absolute() { common.to_path_buf() } else { git_dir.join(common) });
+    if common.file_name()? != ".git" || !common.is_dir() {
+        return None;
+    }
+    let main_root = common.parent()?;
+    let worktree_root = dot_git.parent()?;
+    Some(WorktreeInfo {
+        name: git_dir.file_name()?.to_string_lossy().into_owned(),
+        branch: read_branch(worktree_root, home),
+        main_root: main_root.to_string_lossy().into_owned(),
+        repo: main_root.file_name()?.to_string_lossy().into_owned(),
+    })
+}
+
+/// Removes `.` and folds `..` by text, without touching the disk: `canonicalize` would also
+/// resolve symlinks (`/var` to `/private/var` on macOS) and the path would no longer match the
+/// cwd the OS reports.
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(component);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn branch_from_head(head: &str) -> Option<String> {
@@ -577,5 +636,124 @@ mod tests {
         let huge = format!("{{ \"name\": \"big\", \"pad\": \"{}\" }}", "x".repeat(70 * 1024));
         write(&root.join("package.json"), &huge);
         assert_eq!(detect_at(&root, "node").unwrap().name, "shop");
+    }
+
+    /// A main checkout at `<tmp>/shop` and a linked worktree at `<tmp>/<at>`, as `git worktree add`
+    /// lays them out, with `commondir` as given. Returns (main, worktree).
+    fn linked_fixture(tmp: &TempDir, at: &str, name: &str, head: &str, commondir: &str) -> (PathBuf, PathBuf) {
+        let main = tmp.path().join("shop");
+        let worktree = tmp.path().join(at);
+        let git_dir = main.join(".git/worktrees").join(name);
+        write(&main.join(".git/HEAD"), "ref: refs/heads/main\n");
+        write(&git_dir.join("HEAD"), head);
+        write(&git_dir.join("commondir"), commondir);
+        write(&git_dir.join("gitdir"), &format!("{}\n", worktree.join(".git").display()));
+        write(&worktree.join(".git"), &format!("gitdir: {}\n", git_dir.display()));
+        (main, worktree)
+    }
+
+    fn linked_at(cwd: &Path) -> Option<WorktreeInfo> {
+        linked_worktree_in(cwd, None)
+    }
+
+    #[test]
+    fn linked_worktree_relative_commondir() {
+        let tmp = TempDir::new().unwrap();
+        let (main, worktree) = linked_fixture(&tmp, "shop/.claude/worktrees/cart", "cart", "ref: refs/heads/worktree-cart\n", "../..\n");
+        assert_eq!(
+            linked_at(&worktree),
+            Some(WorktreeInfo {
+                name: "cart".into(),
+                branch: Some("worktree-cart".into()),
+                main_root: lossy(&main),
+                repo: "shop".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn linked_worktree_absolute_commondir() {
+        let tmp = TempDir::new().unwrap();
+        let main = tmp.path().join("shop");
+        let (_, worktree) = linked_fixture(&tmp, "wt-a", "wt-a", "ref: refs/heads/feature/a\n", &lossy(&main.join(".git")));
+        let info = linked_at(&worktree).unwrap();
+        assert_eq!((info.name.as_str(), info.branch.as_deref()), ("wt-a", Some("feature/a")));
+        assert_eq!((info.main_root, info.repo.as_str()), (lossy(&main), "shop"));
+    }
+
+    #[test]
+    fn linked_worktree_relative_gitdir() {
+        // A `.git` file with a relative gitdir resolves against its folder, like `read_branch`.
+        let tmp = TempDir::new().unwrap();
+        let (main, worktree) = linked_fixture(&tmp, "wt-r", "wt-r", "ref: refs/heads/r\n", "../..\n");
+        write(&worktree.join(".git"), "gitdir: ../shop/.git/worktrees/wt-r\n");
+        let info = linked_at(&worktree).unwrap();
+        assert_eq!((info.name.as_str(), info.main_root), ("wt-r", lossy(&main)));
+    }
+
+    #[test]
+    fn linked_worktree_detached_head() {
+        let tmp = TempDir::new().unwrap();
+        let sha = "3f2a9b1c4d5e6f708192a3b4c5d6e7f8091a2b3c\n";
+        let (_, worktree) = linked_fixture(&tmp, "codex/a1b2", "a1b2", sha, "../..\n");
+        assert_eq!(linked_at(&worktree).unwrap().branch.as_deref(), Some("3f2a9b1"));
+    }
+
+    #[test]
+    fn linked_worktree_from_subfolder() {
+        let tmp = TempDir::new().unwrap();
+        let (main, worktree) = linked_fixture(&tmp, "wt-sub", "wt-sub", "ref: refs/heads/sub\n", "../..\n");
+        write(&worktree.join("package.json"), r#"{ "name": "shop" }"#);
+        let cwd = dir(&worktree.join("apps/api/src"));
+        let info = linked_at(&cwd).unwrap();
+        assert_eq!((info.name.as_str(), info.branch.as_deref()), ("wt-sub", Some("sub")));
+        assert_eq!(info.main_root, lossy(&main));
+    }
+
+    #[test]
+    fn main_checkout_is_not_linked() {
+        let tmp = TempDir::new().unwrap();
+        let (main, _) = linked_fixture(&tmp, "wt-m", "wt-m", "ref: refs/heads/m\n", "../..\n");
+        assert_eq!(linked_at(&main), None);
+        assert_eq!(linked_at(&dir(&main.join("src"))), None);
+    }
+
+    #[test]
+    fn submodule_is_not_linked() {
+        // A submodule's `.git` file names a git dir with no `commondir`.
+        let tmp = TempDir::new().unwrap();
+        let top = tmp.path().join("shop");
+        write(&top.join(".git/HEAD"), "ref: refs/heads/main\n");
+        write(&top.join(".git/modules/lib/HEAD"), "ref: refs/heads/main\n");
+        write(&top.join("lib/.git"), "gitdir: ../.git/modules/lib\n");
+        assert_eq!(linked_at(&top.join("lib")), None);
+    }
+
+    #[test]
+    fn plain_folder_is_not_linked() {
+        let tmp = TempDir::new().unwrap();
+        let plain = dir(&tmp.path().join("plain/sub"));
+        assert_eq!(linked_at(&plain), None);
+    }
+
+    #[test]
+    fn odd_worktree_files_give_none() {
+        let tmp = TempDir::new().unwrap();
+        let (_, worktree) = linked_fixture(&tmp, "wt-o", "wt-o", "ref: refs/heads/o\n", "../..\n");
+        let commondir = tmp.path().join("shop/.git/worktrees/wt-o/commondir");
+        // A bare repository's common dir is not `<main>/.git`: no main checkout to name.
+        write(&commondir, &lossy(&tmp.path().join("bare.git")));
+        dir(&tmp.path().join("bare.git"));
+        assert_eq!(linked_at(&worktree), None);
+        // A common dir that does not exist, and an empty commondir.
+        write(&commondir, "../../../nowhere/.git\n");
+        assert_eq!(linked_at(&worktree), None);
+        write(&commondir, "");
+        assert_eq!(linked_at(&worktree), None);
+        // A `.git` file that names no gitdir, or a gitdir that is gone.
+        write(&worktree.join(".git"), "not a gitdir line\n");
+        assert_eq!(linked_at(&worktree), None);
+        write(&worktree.join(".git"), "gitdir: /nowhere/.git/worktrees/wt-o\n");
+        assert_eq!(linked_at(&worktree), None);
     }
 }

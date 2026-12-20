@@ -21,6 +21,7 @@
 //! Every plugin is registered here and allowed in `capabilities/default.json`. Add new ones in
 //! both places in the same commit.
 
+mod agent;
 mod classify;
 mod commands;
 mod docker;

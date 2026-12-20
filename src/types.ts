@@ -61,6 +61,42 @@ export interface PortEntry {
    * `brew services` formula, any LaunchAgent); null for every other process.
    */
   launchd: LaunchdJob | null;
+  /** The agent behind this port (#26): a linked git worktree, or a Claude Code or Codex signal; null when neither. */
+  agent: AgentInfo | null;
+}
+
+/** The agent a row is named after (#26). `worktree` when nothing says which. Mirrors `agent::AgentKind`. */
+export type AgentKind = "claudeCode" | "codex" | "worktree";
+
+/** Why the row has that name, for the inspector's "Why" line. Mirrors `agent::NameSignal`. */
+export type NameSignal = "claudeCodeVar" | "claudeSessionVar" | "claudeFolder" | "codexFolder" | "none";
+
+/** Mirrors `agent::AgentState`. */
+export type AgentState = "working" | "leftBehind" | "unknown";
+
+/** Why the row has that state, for the inspector's "Why" line. Mirrors `agent::StateSignal`. */
+export type StateSignal = "claudePidAlive" | "claudePidGone" | "ancestor" | "cwdGone" | "none";
+
+/** The linked git worktree a process runs in. Mirrors `agent::WorktreeInfo`. */
+export interface WorktreeInfo {
+  /** The worktree's name: the last component of its git directory. */
+  name: string;
+  /** The checked-out branch, or the short sha on a detached HEAD. */
+  branch: string | null;
+  /** The main checkout's root folder. */
+  mainRoot: string;
+  /** The main checkout's folder name. */
+  repo: string;
+}
+
+/** What a port row carries about its agent. Mirrors `agent::AgentInfo`. */
+export interface AgentInfo {
+  kind: AgentKind;
+  nameSignal: NameSignal;
+  state: AgentState;
+  stateSignal: StateSignal;
+  /** null in a main checkout or outside any repository. */
+  worktree: WorktreeInfo | null;
 }
 
 /**

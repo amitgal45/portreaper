@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::agent::AgentInfo;
+
 /// One listening socket, enriched with everything the UI shows about the process behind it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -42,6 +44,9 @@ pub struct PortEntry {
     /// runs it in the user's domain (a `brew services` formula, any LaunchAgent).
     /// `None` for every other process.
     pub launchd: Option<LaunchdJob>,
+    /// The agent behind this port (#26): a linked git worktree, or a Claude Code or Codex signal.
+    /// `None` when there is neither (`agent::should_carry`).
+    pub agent: Option<AgentInfo>,
 }
 
 /// The launchd job behind a process, when launchd runs it in the user's domain (a
@@ -374,6 +379,7 @@ mod tests {
             framework: Some("Next.js".into()),
             container: None,
             launchd: None,
+            agent: None,
         };
         let json = serde_json::to_value(&entry).unwrap();
         assert_eq!(json["processName"], "node");
@@ -385,8 +391,35 @@ mod tests {
         assert_eq!(json["framework"], "Next.js");
         assert_eq!(json["container"], serde_json::Value::Null);
         assert_eq!(json["launchd"], serde_json::Value::Null);
+        assert_eq!(json["agent"], serde_json::Value::Null);
         let back: PortEntry = serde_json::from_value(json).unwrap();
         assert_eq!(back, entry);
+    }
+
+    #[test]
+    fn agent_info_serialises_as_types_ts_expects() {
+        use crate::agent::{AgentKind, AgentState, NameSignal, StateSignal, WorktreeInfo};
+        let info = AgentInfo {
+            kind: AgentKind::ClaudeCode,
+            name_signal: NameSignal::ClaudeCodeVar,
+            state: AgentState::LeftBehind,
+            state_signal: StateSignal::ClaudePidGone,
+            worktree: Some(WorktreeInfo {
+                name: "fix-login".into(),
+                branch: None,
+                main_root: "/Users/dev/code/shop".into(),
+                repo: "shop".into(),
+            }),
+        };
+        let json = serde_json::to_value(&info).unwrap();
+        assert_eq!(json["kind"], "claudeCode");
+        assert_eq!(json["nameSignal"], "claudeCodeVar");
+        assert_eq!(json["state"], "leftBehind");
+        assert_eq!(json["stateSignal"], "claudePidGone");
+        assert_eq!(json["worktree"]["mainRoot"], "/Users/dev/code/shop");
+        assert_eq!(json["worktree"]["branch"], serde_json::Value::Null);
+        let back: AgentInfo = serde_json::from_value(json).unwrap();
+        assert_eq!(back, info);
     }
 
     #[test]
@@ -459,6 +492,7 @@ mod tests {
             framework: Some("Ollama".into()),
             container: None,
             launchd: Some(job),
+            agent: None,
         };
         let json = serde_json::to_value(&entry).unwrap();
         assert_eq!(json["launchd"]["stopCommand"], "brew services stop ollama");

@@ -24,6 +24,7 @@ const base: PortEntry = {
   framework: null,
   container: null,
   launchd: null,
+  agent: null,
 };
 
 const entry = (partial: Partial<PortEntry>): PortEntry => ({ ...base, ...partial });

@@ -36,15 +36,16 @@
 //! none: then no process launchd parents is an orphan in that listing, and none is listed
 //! portless ([`hold_orphans_while_jobs_unknown`]), so no zombie reap reaches a job nobody named.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use listeners::{Listener, SocketState};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, Uid, UpdateKind, Users};
 use thiserror::Error;
 
+use crate::agent::{AgentInfo, EnvSignals};
 use crate::docker::Container;
 use crate::model::{
     BindScope, Category, LaunchdJob, PortEntry, ProcessNode, ProjectInfo, ProjectKind, Protocol,
@@ -254,6 +255,7 @@ pub(crate) fn listing() -> Result<Listing, PortsError> {
                 framework,
                 container: None,
                 launchd: None,
+                agent: None,
             };
             apply_launchd(&mut entry, launchd_of(socket.pid, d.exe.as_deref()));
             entry
@@ -314,6 +316,7 @@ pub(crate) fn listing() -> Result<Listing, PortsError> {
             framework,
             container: None,
             launchd: None,
+            agent: None,
         });
         details.insert(p, d);
     }
@@ -325,6 +328,8 @@ pub(crate) fn listing() -> Result<Listing, PortsError> {
     // After the containers, which protect Docker's entries, and before any caller leaves the
     // hidden ports out: every surface, every kill and the hidden filter see pid-wide protection.
     protect_whole_pids(&mut entries);
+    // #26: last, on the rows that are listed, so the extra reads cover port rows only.
+    attach_agents(&mut entries, &system);
     let argv = details.into_iter().filter(|(_, d)| !d.argv.is_empty()).map(|(pid, d)| (pid, d.argv)).collect();
     Ok(Listing { entries, argv })
 }
@@ -725,6 +730,188 @@ impl ProcessDetails {
     }
 }
 
+/// #26: which agent each row belongs to ([`AgentInfo`]), for the rows' own pids only.
+///
+/// Three tables, each read for one thing (x1):
+/// - the environment: [`env_signals`]' own scratch table, the only one refreshed with it (H1);
+/// - the parents: the listing's `system`, as the listing read it. It is never refreshed here (it
+///   is `&System`), so a refresh for #26 cannot drop a row or its parents from it;
+/// - names and argv[0] of the parents (at most [`MAX_TREE_HOPS`]) and of each `CLAUDE_PID`:
+///   [`named_table`], a scratch table refreshed for those pids only, and only for rows that carry
+///   agent data (`agent::row_carries`, decided first from the environment and the cwd). A pid not
+///   in it after its refresh is gone (a `CLAUDE_PID` then reads Left behind).
+///
+/// A row with no cwd is named by its environment only; one whose process cannot be read gets
+/// `agent: None` or the facts that could be read; never a panic and never a guess.
+fn attach_agents(entries: &mut [PortEntry], system: &System) {
+    let mut row_pids: Vec<Pid> = entries.iter().map(|e| Pid::from_u32(e.pid)).collect();
+    row_pids.sort_unstable();
+    row_pids.dedup();
+    if row_pids.is_empty() {
+        return;
+    }
+    let signals = env_signals(&row_pids);
+    let codex_home = codex_home();
+
+    // Step 1: the cwd reads and the name, per pid. Only the rows that carry agent data go on.
+    let mut carrying: HashMap<u32, (EnvSignals, CwdFacts)> = HashMap::new();
+    let mut seen: HashSet<u32> = HashSet::new();
+    for entry in entries.iter() {
+        if !seen.insert(entry.pid) {
+            continue;
+        }
+        let env = signals.get(&entry.pid).copied().unwrap_or_default();
+        let facts = cwd_facts(entry.cwd.as_deref());
+        if crate::agent::row_carries(&env, facts.cwd.as_deref(), facts.worktree.is_some(), &codex_home) {
+            carrying.insert(entry.pid, (env, facts));
+        }
+    }
+
+    // Step 2, carrying rows only: their parents and CLAUDE_PID targets, for argv[0] (Claude Code
+    // from npm runs as `node`, H3) and whether a CLAUDE_PID is still there.
+    let parent = |p: u32| parent_of(system, p);
+    let mut named: Vec<Pid> = Vec::new();
+    for (&pid, (env, _)) in &carrying {
+        named.extend(env.claude_pid.map(Pid::from_u32));
+        named.extend(ancestors(parent, pid).into_iter().map(Pid::from_u32));
+    }
+    named.sort_unstable();
+    named.dedup();
+    let scratch = named_table(&named);
+    let label = |p: u32| scratch.process(Pid::from_u32(p)).and_then(agent_label_of).map(str::to_string);
+    let pid_name = |p: u32| scratch.process(Pid::from_u32(p)).map(label_or_name);
+
+    let by_pid: HashMap<u32, AgentInfo> = carrying
+        .into_iter()
+        .filter_map(|(pid, (env, facts))| Some((pid, agent_of(pid, &env, facts, &codex_home, parent, label, pid_name)?)))
+        .collect();
+    for entry in entries.iter_mut() {
+        entry.agent = by_pid.get(&entry.pid).cloned();
+    }
+}
+
+/// What a row's cwd says, read once: the cwd (`None` when missing or empty), its linked worktree,
+/// and whether it still exists. No cwd counts as existing: unknown is never "gone".
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CwdFacts {
+    cwd: Option<PathBuf>,
+    worktree: Option<crate::agent::WorktreeInfo>,
+    exists: bool,
+}
+
+/// The filesystem half of a row's agent data (no pid, no `System`), so a test can run it as is.
+fn cwd_facts(cwd: Option<&str>) -> CwdFacts {
+    let Some(cwd) = crate::agent::known_cwd(cwd.map(Path::new)) else {
+        return CwdFacts { cwd: None, worktree: None, exists: true };
+    };
+    let worktree = crate::project::linked_worktree(cwd);
+    // Gone only when the filesystem says so; a folder we may not read is not "gone".
+    let exists = !matches!(cwd.try_exists(), Ok(false));
+    CwdFacts { cwd: Some(cwd.to_path_buf()), worktree, exists }
+}
+
+/// #26: names and argv of `pids` only, in a table made for this one read (x1), so the listing's
+/// `system` is never refreshed for #26. Remove-dead `true`, as in [`env_signals`]: the table starts
+/// empty and holds only `pids`, so either meaning of the flag leaves the same table, live pids only.
+fn named_table(pids: &[Pid]) -> System {
+    let mut scratch = System::new();
+    if !pids.is_empty() {
+        scratch.refresh_processes_specifics(
+            ProcessesToUpdate::Some(pids),
+            true,
+            ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+        );
+    }
+    scratch
+}
+
+/// One row's agent data on top of its [`CwdFacts`], composed by `agent::agent_info`. `parent`
+/// walks the listing's table; `label` (`claude`/`codex`, for the ancestors) and `pid_name` (for
+/// `CLAUDE_PID`, `None` = gone) read the named-pid table. No `System` here, so a test can feed
+/// each source on its own.
+fn agent_of(
+    pid: u32,
+    env: &EnvSignals,
+    facts: CwdFacts,
+    codex_home: &Path,
+    parent: impl Fn(u32) -> Option<u32>,
+    label: impl Fn(u32) -> Option<String>,
+    pid_name: impl Fn(u32) -> Option<String>,
+) -> Option<AgentInfo> {
+    let ancestor_names: Vec<String> = ancestors(parent, pid).into_iter().filter_map(label).collect();
+    agent_from_facts(env, facts, codex_home, pid_name, &ancestor_names)
+}
+
+/// [`CwdFacts`] into `agent::agent_info`: the step `agent_of` and the removed-worktree test share.
+fn agent_from_facts(
+    env: &EnvSignals,
+    facts: CwdFacts,
+    codex_home: &Path,
+    pid_name: impl Fn(u32) -> Option<String>,
+    ancestor_names: &[String],
+) -> Option<AgentInfo> {
+    crate::agent::agent_info(env, facts.cwd.as_deref(), facts.worktree, facts.exists, codex_home, pid_name, ancestor_names)
+}
+
+/// H1: each row's environment, scanned for the three names and dropped. The blocks live only in
+/// `scratch`, a table made for this one read and dropped when this returns; only the
+/// [`EnvSignals`] leave. A process whose environment cannot be read gives no signals.
+fn env_signals(pids: &[Pid]) -> HashMap<u32, EnvSignals> {
+    let mut scratch = System::new();
+    scratch.refresh_processes_specifics(
+        ProcessesToUpdate::Some(pids),
+        true,
+        ProcessRefreshKind::nothing().with_environ(UpdateKind::Always),
+    );
+    pids.iter()
+        .filter_map(|&pid| {
+            let process = scratch.process(pid)?;
+            Some((pid.as_u32(), crate::agent::scan_env(process.environ().iter().map(|var| var.as_os_str()))))
+        })
+        .collect()
+}
+
+/// `pid`'s parents, nearest first, at most [`MAX_TREE_HOPS`], stopping before pid 1 (H3: parent 1
+/// is never a signal) and at a loop. `parent` is the listing's table (`parent_of`).
+fn ancestors(parent: impl Fn(u32) -> Option<u32>, pid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut current = pid;
+    while out.len() < MAX_TREE_HOPS {
+        match parent(current) {
+            Some(parent) if parent > 1 && parent != current && parent != pid && !out.contains(&parent) => {
+                out.push(parent);
+                current = parent;
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// `claude` or `codex` by the process's name or its argv[0] (`agent::agent_label`).
+fn agent_label_of(process: &sysinfo::Process) -> Option<&'static str> {
+    let name = process.name().to_string_lossy();
+    let argv0 = process.cmd().first().map(|arg| arg.to_string_lossy());
+    crate::agent::agent_label(&name, argv0.as_deref())
+}
+
+/// What `agent::agent_state` compares a `CLAUDE_PID` against: the label, else the process name.
+fn label_or_name(process: &sysinfo::Process) -> String {
+    match agent_label_of(process) {
+        Some(label) => label.to_string(),
+        None => process.name().to_string_lossy().into_owned(),
+    }
+}
+
+/// PortReaper's own `$CODEX_HOME`, else `$HOME/.codex` (H4). Read once per listing. Empty when
+/// neither is set: `agent::agent_name` takes no Codex folder from a relative path.
+fn codex_home() -> PathBuf {
+    match std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+        Some(home) => PathBuf::from(home),
+        None => std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| Path::new(&h).join(".codex")).unwrap_or_default(),
+    }
+}
+
 fn path_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
@@ -998,6 +1185,7 @@ mod tests {
             framework,
             container: None,
             launchd: None,
+            agent: None,
         }
     }
 
@@ -1636,5 +1824,96 @@ mod tests {
         assert!(!entry.protected);
         assert_eq!(entry.category, Category::Ai);
         assert_eq!(entry.framework.as_deref(), Some("MCP"));
+    }
+
+    // #26: the cwd reads + `agent::agent_info`, as `agent_of` runs them (DONE MEANS 5).
+
+    fn write_file(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn removed_claude_worktree_is_left_behind() {
+        use crate::agent::{AgentKind, AgentState, NameSignal, StateSignal};
+
+        // `git worktree add` layout, as project.rs's `linked_fixture` lays it out.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main = tmp.path().join("shop");
+        let worktree = main.join(".claude/worktrees/x");
+        let git_dir = main.join(".git/worktrees/x");
+        write_file(&main.join(".git/HEAD"), "ref: refs/heads/main\n");
+        write_file(&git_dir.join("HEAD"), "ref: refs/heads/worktree-x\n");
+        write_file(&git_dir.join("commondir"), "../..\n");
+        write_file(&git_dir.join("gitdir"), &format!("{}\n", worktree.join(".git").display()));
+        write_file(&worktree.join(".git"), &format!("gitdir: {}\n", git_dir.display()));
+        let cwd = worktree.to_string_lossy().into_owned();
+        let codex_home = tmp.path().join(".codex");
+
+        // The fixture is a linked worktree while it is there.
+        let live = cwd_facts(Some(&cwd));
+        assert!(live.exists);
+        assert_eq!(live.worktree.as_ref().map(|w| w.name.as_str()), Some("x"));
+
+        std::fs::remove_dir_all(&worktree).unwrap();
+        let facts = cwd_facts(Some(&cwd));
+        assert!(!facts.exists);
+        assert_eq!(facts.worktree, None);
+        let env = EnvSignals::default();
+        assert!(crate::agent::row_carries(&env, facts.cwd.as_deref(), facts.worktree.is_some(), &codex_home));
+        let info = agent_from_facts(&env, facts, &codex_home, |_| None, &[]).expect("a gone .claude/worktrees/x carries agent data");
+        assert_eq!((info.kind, info.name_signal), (AgentKind::ClaudeCode, NameSignal::ClaudeFolder));
+        assert_eq!((info.state, info.state_signal), (AgentState::LeftBehind, StateSignal::CwdGone));
+        assert_eq!(info.worktree, None);
+    }
+
+    // x1: the parents come from the listing's table, names and argv from the named-pid table.
+
+    /// What `agent_label_of` / `label_or_name` give, for a test's name table.
+    fn label_in(names: &HashMap<u32, &str>, pid: u32) -> Option<String> {
+        names.get(&pid).and_then(|name| crate::agent::agent_label(name, None)).map(str::to_string)
+    }
+
+    #[test]
+    fn ancestor_label_comes_from_the_named_table_not_the_parents_walk() {
+        use crate::agent::{AgentState, StateSignal};
+
+        // Row 400 (CLAUDECODE, no cwd) -> zsh 300 -> claude 200 -> 1. The listing's table has the
+        // parents and no names; the named-pid table has the names and no parents.
+        let listing: HashMap<u32, u32> = HashMap::from([(400, 300), (300, 200), (200, 1)]);
+        let names: HashMap<u32, &str> = HashMap::from([(300, "zsh"), (200, "claude")]);
+        let env = EnvSignals { claudecode: true, ..EnvSignals::default() };
+        let facts = CwdFacts { cwd: None, worktree: None, exists: true };
+        let info = agent_of(
+            400,
+            &env,
+            facts,
+            Path::new("/nonexistent/.codex"),
+            |p| listing.get(&p).copied(),
+            |p| label_in(&names, p),
+            |p| names.get(&p).map(|n| label_in(&names, p).unwrap_or_else(|| n.to_string())),
+        )
+        .expect("CLAUDECODE carries agent data");
+        assert_eq!((info.state, info.state_signal), (AgentState::Working, StateSignal::Ancestor));
+    }
+
+    #[test]
+    fn claude_pid_missing_from_the_named_table_is_gone() {
+        use crate::agent::{AgentState, StateSignal};
+
+        // CLAUDE_PID 200 is still in the listing's table (as the row's parent) but not in the
+        // named-pid table after its refresh: it is gone, whatever the listing remembers.
+        let listing: HashMap<u32, u32> = HashMap::from([(400, 200)]);
+        let env = EnvSignals { claudecode: true, session_id: true, claude_pid: Some(200) };
+        let facts = CwdFacts { cwd: None, worktree: None, exists: true };
+        let info = agent_of(400, &env, facts, Path::new("/nonexistent/.codex"), |p| listing.get(&p).copied(), |_| None, |_| None)
+            .expect("CLAUDECODE carries agent data");
+        assert_eq!((info.state, info.state_signal), (AgentState::LeftBehind, StateSignal::ClaudePidGone));
+    }
+
+    #[test]
+    fn empty_cwd_reads_as_no_cwd() {
+        assert_eq!(cwd_facts(Some("")), CwdFacts { cwd: None, worktree: None, exists: true });
+        assert_eq!(cwd_facts(None), CwdFacts { cwd: None, worktree: None, exists: true });
     }
 }
